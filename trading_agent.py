@@ -27,6 +27,11 @@ from zoneinfo import ZoneInfo
 
 from db import db, companies, headlines, market_data
 
+from trading_costs import (
+    calculate_trade_costs,
+    simulated_execution_price,
+)
+
 from rl_brain import (
     acquire_model_lock,
     get_brain,
@@ -242,7 +247,9 @@ def must_close_all_positions(
     if now is None:
         now = utc_now()
 
-    now_et = now.astimezone(EASTERN)
+    now_et = now.astimezone(
+        EASTERN
+    )
 
     if now_et.weekday() >= 5:
         return False
@@ -254,28 +261,24 @@ def must_close_all_positions(
         microsecond=0,
     )
 
-    market_close = now_et.replace(
-        hour=16,
-        minute=0,
-        second=0,
-        microsecond=0,
-    )
-
     return (
-        force_close
-        <= now_et
-        < market_close
+        now_et >= force_close
     )
 
 
 def format_et(value) -> str:
-    dt = aware_utc(value)
+
+    dt = aware_utc(
+        value
+    )
 
     if dt is None:
         return "N/A"
 
     return (
-        dt.astimezone(EASTERN)
+        dt.astimezone(
+            EASTERN
+        )
         .strftime(
             "%b %d, %Y %I:%M %p ET"
         )
@@ -727,13 +730,19 @@ def execute_buy(
         "symbol"
     ]
 
-    price = safe_float(
+    # Raw observed market price.
+    #
+    # IMPORTANT:
+    # This is kept separate from simulated execution price.
+    # avg_price uses this raw price so fees/slippage do NOT
+    # make the hard stop-loss trigger early.
+    market_price = safe_float(
         state.get(
             "price"
         )
     )
 
-    if price <= 0:
+    if market_price <= 0:
         return None
 
     agent = get_agent_state()
@@ -768,7 +777,7 @@ def execute_buy(
                 )
                 or 0
             )
-            * price
+            * market_price
         )
 
     max_position_value = (
@@ -792,20 +801,131 @@ def execute_buy(
         cash,
     )
 
+    if amount_to_spend <= 0:
+        return None
+
+    # =====================================================
+    # ESTIMATE BUY EXECUTION PRICE
+    # =====================================================
+
+    estimated_execution_price = (
+        simulated_execution_price(
+            side="BUY",
+            market_price=market_price,
+        )
+    )
+
+    if estimated_execution_price <= 0:
+        return None
+
+    # Size using the worse simulated fill price,
+    # not the raw market price.
     shares = int(
         amount_to_spend
-        // price
+        // estimated_execution_price
     )
 
     if shares < 1:
         return None
 
-    trade_value = (
-        shares
-        * price
+    # =====================================================
+    # CALCULATE BUY COST
+    # =====================================================
+
+    costs = calculate_trade_costs(
+        side="BUY",
+        market_price=market_price,
+        shares=shares,
     )
 
+    # Make absolutely sure the simulated order
+    # fits inside the amount available to spend.
+    while (
+        shares > 0
+        and safe_float(
+            costs.get(
+                "cash_required"
+            )
+        ) > amount_to_spend
+    ):
+
+        shares -= 1
+
+        if shares < 1:
+            return None
+
+        costs = calculate_trade_costs(
+            side="BUY",
+            market_price=market_price,
+            shares=shares,
+        )
+
+    execution_price = safe_float(
+        costs.get(
+            "execution_price"
+        )
+    )
+
+    gross_value = safe_float(
+        costs.get(
+            "gross_value"
+        )
+    )
+
+    cash_required = safe_float(
+        costs.get(
+            "cash_required"
+        )
+    )
+
+    explicit_fees = safe_float(
+        costs.get(
+            "explicit_fees"
+        )
+    )
+
+    slippage_cost = safe_float(
+        costs.get(
+            "slippage_cost"
+        )
+    )
+
+    total_friction = safe_float(
+        costs.get(
+            "total_friction"
+        )
+    )
+
+    if (
+        execution_price <= 0
+        or cash_required <= 0
+    ):
+        return None
+
+    # Effective accounting cost per share.
+    #
+    # This CAN include slippage/fees.
+    # It is NOT used by the stop-loss.
+    effective_cost_basis_price = (
+        cash_required
+        / shares
+    )
+
+    # Raw market purchase value.
+    #
+    # This is what we use when calculating avg_price
+    # for stop-loss purposes.
+    raw_market_value = (
+        shares
+        * market_price
+    )
+
+    # =====================================================
+    # UPDATE POSITION
+    # =====================================================
+
     if existing:
+
         old_shares = int(
             existing.get(
                 "shares"
@@ -813,24 +933,66 @@ def execute_buy(
             or 0
         )
 
+        # RAW average market entry.
+        # STOP LOSS USES THIS.
         old_avg = safe_float(
             existing.get(
                 "avg_price"
             )
         )
 
+        # Accounting cost basis including execution costs.
+        old_cost_basis_price = safe_float(
+            existing.get(
+                "cost_basis_price"
+            )
+        )
+
+        # Backward compatibility for positions created
+        # before cost_basis_price existed.
+        if old_cost_basis_price <= 0:
+            old_cost_basis_price = old_avg
+
         new_shares = (
             old_shares
             + shares
         )
+
+        # -------------------------------------------------
+        # RAW ENTRY AVERAGE
+        #
+        # NO fees/slippage here.
+        # This protects the hard stop-loss.
+        # -------------------------------------------------
 
         new_avg = (
             (
                 old_shares
                 * old_avg
             )
-            + trade_value
+            + raw_market_value
         ) / new_shares
+
+        # -------------------------------------------------
+        # ACCOUNTING COST BASIS
+        #
+        # Includes execution slippage / fees.
+        # -------------------------------------------------
+
+        old_total_cost = (
+            old_shares
+            * old_cost_basis_price
+        )
+
+        new_total_cost = (
+            old_total_cost
+            + cash_required
+        )
+
+        new_cost_basis_price = (
+            new_total_cost
+            / new_shares
+        )
 
         agent_positions.update_one(
             {"symbol": symbol},
@@ -838,10 +1000,19 @@ def execute_buy(
                 "$set": {
                     "shares":
                         new_shares,
+
+                    # Raw market average.
+                    # Used by stop-loss.
                     "avg_price":
                         new_avg,
+
+                    # True accounting basis.
+                    "cost_basis_price":
+                        new_cost_basis_price,
+
                     "last_price":
-                        price,
+                        market_price,
+
                     "updated_at":
                         now,
                 }
@@ -849,29 +1020,48 @@ def execute_buy(
         )
 
     else:
+
         agent_positions.insert_one(
             {
                 "symbol":
                     symbol,
+
                 "shares":
                     shares,
+
+                # RAW market entry price.
+                # STOP LOSS USES THIS.
                 "avg_price":
-                    price,
+                    market_price,
+
+                # Actual cost including simulated
+                # execution slippage / fees.
+                "cost_basis_price":
+                    effective_cost_basis_price,
+
                 "last_price":
-                    price,
+                    market_price,
+
                 "opened_at":
                     now,
+
                 "updated_at":
                     now,
             }
         )
 
+    # =====================================================
+    # UPDATE CASH
+    # =====================================================
+
+    # Deduct what the simulated trade ACTUALLY cost,
+    # not simply market_price * shares.
     agent_state.update_one(
         {"_id": AGENT_ID},
         {
             "$inc": {
                 "cash":
-                    -trade_value
+                    -cash_required
             },
             "$set": {
                 "updated_at":
@@ -880,39 +1070,119 @@ def execute_buy(
         },
     )
 
+    # =====================================================
+    # RECORD BUY
+    # =====================================================
+
     trade = {
         "trade_id":
             str(uuid4()),
+
         "timestamp":
             now,
+
         "symbol":
             symbol,
+
         "side":
             "BUY",
+
         "shares":
             shares,
+
+        # Actual simulated fill.
         "price":
-            price,
+            execution_price,
+
+        # Raw observed market price.
+        "market_price":
+            market_price,
+
+        "execution_price":
+            execution_price,
+
         "value":
-            trade_value,
+            gross_value,
+
+        "gross_value":
+            gross_value,
+
+        "cash_required":
+            cash_required,
+
+        # Keep raw entry separate.
+        "entry_price":
+            market_price,
+
+        "raw_entry_price":
+            market_price,
+
+        # Accounting entry including BUY friction.
+        "cost_basis_price":
+            effective_cost_basis_price,
+
         "realized_pnl":
             None,
-        "entry_price":
-            price,
+
+        "commission":
+            safe_float(
+                costs.get(
+                    "commission"
+                )
+            ),
+
+        "sec_fee":
+            safe_float(
+                costs.get(
+                    "sec_fee"
+                )
+            ),
+
+        "finra_taf":
+            safe_float(
+                costs.get(
+                    "finra_taf"
+                )
+            ),
+
+        "explicit_fees":
+            explicit_fees,
+
+        "slippage_bps":
+            safe_float(
+                costs.get(
+                    "slippage_bps"
+                )
+            ),
+
+        "slippage_cost":
+            slippage_cost,
+
+        "total_friction":
+            total_friction,
+
         "agent_type":
             "PYTORCH_DUELING_DDQN_V2",
+
         "state_vector":
             state.get(
                 "state_vector",
                 [],
             ),
+
         "state_snapshot":
             state,
+
         "rl_decision":
             decision,
+
         "reason":
             (
                 "PyTorch RL chose BUY. "
+                f"Market=${market_price:.4f}; "
+                f"fill=${execution_price:.4f}; "
+                f"slippage=${slippage_cost:.4f}; "
+                f"fees=${explicit_fees:.4f}; "
                 f"Q={decision.get('q_values')}; "
                 f"epsilon={decision.get('epsilon', 0):.3f}; "
                 f"explored={decision.get('explored', False)}"
@@ -927,7 +1197,9 @@ def execute_buy(
         state=state,
         action_index=ACTION_BUY,
         decision=decision,
-        trade_id=trade["trade_id"],
+        trade_id=trade[
+            "trade_id"
+        ],
         trainable=True,
     )
 
@@ -964,46 +1236,166 @@ def execute_sell(
     if shares <= 0:
         return None
 
-    price = safe_float(
+    # =====================================================
+    # RAW MARKET VALUES
+    # =====================================================
+
+    market_price = safe_float(
         state.get(
             "price"
         )
     )
 
+    # Raw average entry price.
+    #
+    # IMPORTANT:
+    # This stays fee-free because the hard stop-loss
+    # is based on raw market movement.
     avg_price = safe_float(
         position.get(
             "avg_price"
         )
     )
 
-    if price <= 0 or avg_price <= 0:
+    if (
+        market_price <= 0
+        or avg_price <= 0
+    ):
         return None
 
-    trade_value = (
-        shares
-        * price
+    # True accounting cost basis from BUY.
+    cost_basis_price = safe_float(
+        position.get(
+            "cost_basis_price"
+        )
     )
 
-    realized_pnl = (
-        price
-        - avg_price
-    ) * shares
+    # Backward compatibility for any position created
+    # before cost_basis_price existed.
+    if cost_basis_price <= 0:
+        cost_basis_price = avg_price
 
-    realized_return_percent = (
+    # =====================================================
+    # RAW MARKET RETURN
+    # =====================================================
+
+    # This is deliberately NOT fee-adjusted.
+    #
+    # This is the same type of percentage used by
+    # stop-loss logic.
+    raw_market_return_percent = (
         (
-            price
+            market_price
             - avg_price
         )
         / avg_price
         * 100.0
     )
 
+    raw_market_pnl = (
+        market_price
+        - avg_price
+    ) * shares
+
+    # =====================================================
+    # SELL EXECUTION COSTS
+    # =====================================================
+
+    costs = calculate_trade_costs(
+        side="SELL",
+        market_price=market_price,
+        shares=shares,
+    )
+
+    execution_price = safe_float(
+        costs.get(
+            "execution_price"
+        )
+    )
+
+    gross_value = safe_float(
+        costs.get(
+            "gross_value"
+        )
+    )
+
+    net_proceeds = safe_float(
+        costs.get(
+            "net_proceeds"
+        )
+    )
+
+    explicit_fees = safe_float(
+        costs.get(
+            "explicit_fees"
+        )
+    )
+
+    slippage_cost = safe_float(
+        costs.get(
+            "slippage_cost"
+        )
+    )
+
+    total_friction = safe_float(
+        costs.get(
+            "total_friction"
+        )
+    )
+
+    if (
+        execution_price <= 0
+        or net_proceeds <= 0
+    ):
+        return None
+
+    # =====================================================
+    # TRUE ACCOUNTING COST BASIS
+    # =====================================================
+
+    cost_basis = (
+        shares
+        * cost_basis_price
+    )
+
+    # Actual money received per share after
+    # SELL-side regulatory fees.
+    net_effective_exit_price = (
+        net_proceeds
+        / shares
+    )
+
+    # =====================================================
+    # TRUE AFTER-COST PROFIT / LOSS
+    # =====================================================
+
+    realized_pnl = (
+        net_proceeds
+        - cost_basis
+    )
+
+    realized_return_percent = (
+        (
+            realized_pnl
+            / cost_basis
+        )
+        * 100.0
+        if cost_basis > 0
+        else 0.0
+    )
+
+    # =====================================================
+    # UPDATE CASH
+    # =====================================================
+
+    # Cash receives actual simulated net proceeds,
+    # not market_price * shares.
     agent_state.update_one(
         {"_id": AGENT_ID},
         {
             "$inc": {
                 "cash":
-                    trade_value
+                    net_proceeds
             },
             "$set": {
                 "updated_at":
@@ -1016,43 +1408,158 @@ def execute_sell(
         {"symbol": symbol}
     )
 
+    # =====================================================
+    # RECORD SELL
+    # =====================================================
+
     trade = {
         "trade_id":
             str(uuid4()),
+
         "timestamp":
             now,
+
         "symbol":
             symbol,
+
         "side":
             "SELL",
+
         "shares":
             shares,
+
+        # Simulated fill after adverse slippage.
         "price":
-            price,
+            execution_price,
+
+        # Raw market price seen by the AI.
+        "market_price":
+            market_price,
+
+        "execution_price":
+            execution_price,
+
+        # Actual amount received per share
+        # after SELL fees.
+        "net_effective_exit_price":
+            net_effective_exit_price,
+
         "value":
-            trade_value,
+            gross_value,
+
+        "gross_value":
+            gross_value,
+
+        "net_proceeds":
+            net_proceeds,
+
+        # =================================================
+        # ENTRY / COST INFORMATION
+        # =================================================
+
+        # Fee-adjusted accounting entry.
         "entry_price":
+            cost_basis_price,
+
+        # Raw market entry.
+        "raw_entry_price":
             avg_price,
+
+        "cost_basis_price":
+            cost_basis_price,
+
+        "cost_basis":
+            cost_basis,
+
+        # =================================================
+        # RAW MARKET MOVEMENT
+        #
+        # Fees DO NOT affect these values.
+        # =================================================
+
+        "raw_market_return_percent":
+            raw_market_return_percent,
+
+        "raw_market_pnl":
+            raw_market_pnl,
+
+        # =================================================
+        # TRUE AFTER-COST RESULTS
+        # =================================================
+
         "realized_pnl":
             realized_pnl,
+
         "realized_return_percent":
             realized_return_percent,
+
+        # =================================================
+        # EXECUTION COSTS
+        # =================================================
+
+        "commission":
+            safe_float(
+                costs.get(
+                    "commission"
+                )
+            ),
+
+        "sec_fee":
+            safe_float(
+                costs.get(
+                    "sec_fee"
+                )
+            ),
+
+        "finra_taf":
+            safe_float(
+                costs.get(
+                    "finra_taf"
+                )
+            ),
+
+        "explicit_fees":
+            explicit_fees,
+
+        "slippage_bps":
+            safe_float(
+                costs.get(
+                    "slippage_bps"
+                )
+            ),
+
+        "slippage_cost":
+            slippage_cost,
+
+        "total_friction":
+            total_friction,
+
         "agent_type":
             "PYTORCH_DUELING_DDQN_V2",
+
         "state_vector":
             state.get(
                 "state_vector",
                 [],
             ),
+
         "state_snapshot":
             state,
+
         "rl_decision":
             decision,
+
         "reason":
             (
                 reason_override
                 or (
                     "PyTorch RL chose SELL. "
+                    f"Market=${market_price:.4f}; "
+                    f"fill=${execution_price:.4f}; "
+                    f"net=${net_effective_exit_price:.4f}/share; "
+                    f"slippage=${slippage_cost:.4f}; "
+                    f"fees=${explicit_fees:.4f}; "
+                    f"net P/L=${realized_pnl:.2f}; "
                     f"Q={decision.get('q_values')}; "
                     f"epsilon={decision.get('epsilon', 0):.3f}; "
                     f"explored={decision.get('explored', False)}"
@@ -1064,15 +1571,45 @@ def execute_sell(
         trade
     )
 
+    # =====================================================
+    # RL ACTION RECORD
+    # =====================================================
+
     record_pending_action(
         state=state,
         action_index=ACTION_SELL,
         decision=decision,
-        trade_id=trade["trade_id"],
+        trade_id=trade[
+            "trade_id"
+        ],
         trainable=trainable,
         extra={
             "realized_return_percent":
                 realized_return_percent,
+
+            "raw_market_return_percent":
+                raw_market_return_percent,
+
+            "market_price":
+                market_price,
+
+            "execution_price":
+                execution_price,
+
+            "net_effective_exit_price":
+                net_effective_exit_price,
+
+            "net_proceeds":
+                net_proceeds,
+
+            "explicit_fees":
+                explicit_fees,
+
+            "slippage_cost":
+                slippage_cost,
+
+            "total_friction":
+                total_friction,
         },
     )
 
@@ -1480,6 +2017,64 @@ def _run_agent_impl() -> dict:
         }
 
     # -----------------------------------------------------
+    # 6. Mandatory 3:55 PM liquidation.
+    # -----------------------------------------------------
+
+    if must_close_all_positions(
+        now
+    ):
+        forced = force_close_all(
+            state_map,
+            now,
+            (
+                "End-of-day forced exit at 3:55 PM ET. "
+                "No overnight positions."
+            ),
+            brain=brain,
+        )
+
+        brain.save()
+
+        agent_state.update_one(
+            {"_id": AGENT_ID},
+            {
+                "$set": {
+                    "last_run":
+                        now,
+                    "updated_at":
+                        now,
+                    "last_status":
+                        (
+                            f"End-of-day liquidation: "
+                            f"{len(forced)} positions closed"
+                        ),
+                }
+            },
+        )
+
+        return {
+            "enabled":
+                True,
+            "status":
+                "End-of-day liquidation",
+            "states_recorded":
+                len(states),
+            "trades":
+                len(forced),
+            "action_rewards":
+                action_rewards,
+            "trade_reviews":
+                trade_reviews,
+            "predictions":
+                prediction_updates,
+            "training":
+                training,
+            "model":
+                brain.status(),
+        }
+
+
+    # -----------------------------------------------------
     # 4. Do not open/close neural trades outside market hours.
     # -----------------------------------------------------
 
@@ -1569,62 +2164,7 @@ def _run_agent_impl() -> dict:
                 brain.status(),
         }
 
-    # -----------------------------------------------------
-    # 6. Mandatory 3:55 PM liquidation.
-    # -----------------------------------------------------
 
-    if must_close_all_positions(
-        now
-    ):
-        forced = force_close_all(
-            state_map,
-            now,
-            (
-                "End-of-day forced exit at 3:55 PM ET. "
-                "No overnight positions."
-            ),
-            brain=brain,
-        )
-
-        brain.save()
-
-        agent_state.update_one(
-            {"_id": AGENT_ID},
-            {
-                "$set": {
-                    "last_run":
-                        now,
-                    "updated_at":
-                        now,
-                    "last_status":
-                        (
-                            f"End-of-day liquidation: "
-                            f"{len(forced)} positions closed"
-                        ),
-                }
-            },
-        )
-
-        return {
-            "enabled":
-                True,
-            "status":
-                "End-of-day liquidation",
-            "states_recorded":
-                len(states),
-            "trades":
-                len(forced),
-            "action_rewards":
-                action_rewards,
-            "trade_reviews":
-                trade_reviews,
-            "predictions":
-                prediction_updates,
-            "training":
-                training,
-            "model":
-                brain.status(),
-        }
 
     # -----------------------------------------------------
     # 7. Neural decisions.
@@ -2264,6 +2804,103 @@ def get_prediction_accuracy_stats() -> dict:
         "correct": total_correct,
         "accuracy": overall_accuracy,
         "by_horizon": by_horizon,
+    }
+
+def get_today_trade_stats() -> dict:
+
+    now_et = eastern_now()
+
+    # Beginning of the current calendar day
+    # in Eastern Time.
+    start_et = now_et.replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+
+    # Beginning of tomorrow.
+    end_et = (
+        start_et
+        + timedelta(days=1)
+    )
+
+    start_utc = start_et.astimezone(
+        timezone.utc
+    )
+
+    end_utc = end_et.astimezone(
+        timezone.utc
+    )
+
+    # Get all RL-agent executions made today.
+    trades = list(
+        agent_trades.find(
+            {
+                "timestamp": {
+                    "$gte": start_utc,
+                    "$lt": end_utc,
+                },
+
+                "agent_type": {
+                    "$regex":
+                        r"^PYTORCH_DUELING_DDQN"
+                },
+            },
+            {
+                "_id": 0,
+            },
+        )
+    )
+
+    completed_trades = 0
+    wins = 0
+    realized_pnl = 0.0
+
+    for trade in trades:
+
+        # A trade is counted when the position closes.
+        #
+        # BUY -> SELL = 1 completed trade.
+        if trade.get("side") != "SELL":
+            continue
+
+        completed_trades += 1
+
+        pnl = safe_float(
+            trade.get(
+                "realized_pnl"
+            )
+        )
+
+        realized_pnl += pnl
+
+        if pnl > 0:
+            wins += 1
+
+    win_rate = (
+        wins
+        / completed_trades
+        * 100.0
+        if completed_trades
+        else 0.0
+    )
+
+    return {
+        "trade_count":
+            completed_trades,
+
+        "closed_trades":
+            completed_trades,
+
+        "winning_trades":
+            wins,
+
+        "win_rate":
+            win_rate,
+
+        "realized_pnl":
+            realized_pnl,
     }
 
 

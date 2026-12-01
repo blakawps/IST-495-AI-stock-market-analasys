@@ -220,15 +220,12 @@ def scrape_stocktwits(
             break
 
         if response.status_code == 429:
-
             print(
-                f"Stocktwits rate limit "
-                f"for {symbol}. Waiting..."
+                f"Stocktwits rate limit for {symbol}. "
+                f"Skipping this symbol until the next cycle."
             )
 
-            time.sleep(10)
-
-            continue
+            break
 
         if response.status_code != 200:
 
